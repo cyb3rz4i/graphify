@@ -3,37 +3,132 @@ const {Graph, YAxis, Dataset} = require('../db/models')
 const {AWS_KEY, AWS_SECRET, AWS_BUCKET} =
   process.env || require('../../secrets')
 const AWS = require('aws-sdk')
-// set all the keys and region here
+const {getDatasetFromS3} = require('../utils')
+const crypto = require('crypto')
+const {
+  createHttpError,
+  requireUser,
+  requireOwnership
+} = require('./access')
+
 AWS.config.update({
   accessKeyId: AWS_KEY,
   secretAccessKey: AWS_SECRET,
   region: 'us-east-2'
 })
-const {getDatasetFromS3} = require('../utils')
-const crypto = require('crypto')
+
+const s3 = new AWS.S3({apiVersion: '2006-03-01'})
+
+const normalizeYAxes = yAxis => {
+  if (Array.isArray(yAxis)) return yAxis.filter(Boolean)
+  if (!yAxis) return []
+  return [yAxis]
+}
+
+const getGraphByGraphId = (graphId, include = []) => {
+  return Graph.findOne({
+    where: {graphId},
+    include
+  })
+}
+
+const getOwnedGraphByGraphId = async (graphId, user, include = []) => {
+  const graph = await getGraphByGraphId(graphId, include)
+  return requireOwnership(graph, user, 'graph')
+}
+
+const getOwnedDatasetByAwsId = async (awsId, user) => {
+  const dataset = await Dataset.findOne({where: {awsId}})
+  return requireOwnership(dataset, user, 'dataset')
+}
 
 module.exports = router
 
-router.get('/:graphId', (req, res, next) => {
-  const {graphId} = req.params
-  Graph.findOne({
-    where: {graphId},
-    include: [{model: YAxis}, {model: Dataset}]
-  })
-    .then(graph => {
-      const {awsId} = graph.dataset.dataValues
-      const graphDataObj = {}
-      getDatasetFromS3(awsId).then(dataset => {
-        graphDataObj.dataset = dataset
-        graphDataObj.graph = graph
-        res.send(graphDataObj)
-      })
-    })
-    .catch(next)
+router.get('/aws/:awsId', async (req, res, next) => {
+  try {
+    const user = requireUser(
+      req.user,
+      'You must be logged in to access a dataset'
+    )
+    const {awsId} = req.params
+
+    await getOwnedDatasetByAwsId(awsId, user)
+
+    const result = await s3.getObject({Bucket: AWS_BUCKET, Key: awsId}).promise()
+    const parsedDataset = JSON.parse(result.Body)
+    parsedDataset.dataset.awsId = awsId
+    res.json(parsedDataset)
+  } catch (err) {
+    next(err)
+  }
 })
 
-router.post('/', (req, res, next) => {
-  if (req.user) {
+router.get('/aws/images/:awsId', async (req, res, next) => {
+  try {
+    const user = requireUser(
+      req.user,
+      'You must be logged in to access a dataset'
+    )
+    const {awsId} = req.params
+
+    await getOwnedGraphByGraphId(awsId, user)
+
+    const result = await s3.getObject({Bucket: AWS_BUCKET, Key: awsId}).promise()
+    res.json(JSON.parse(result.Body))
+  } catch (err) {
+    next(err)
+  }
+})
+
+router.post('/aws', async (req, res, next) => {
+  try {
+    requireUser(req.user, 'Please log in to save your data')
+
+    const awsId = crypto
+      .randomBytes(8)
+      .toString('base64')
+      .replace(/\//g, '7')
+    const {dataset, columnObj} = req.body
+    const stringifiedDataset = JSON.stringify({dataset, columnObj})
+
+    await s3
+      .putObject({
+        Bucket: AWS_BUCKET,
+        Key: awsId,
+        Body: stringifiedDataset
+      })
+      .promise()
+
+    res.status(200).send(awsId)
+  } catch (err) {
+    next(err)
+  }
+})
+
+router.get('/:graphId', async (req, res, next) => {
+  try {
+    const {graphId} = req.params
+    const graph = await getGraphByGraphId(graphId, [{model: YAxis}, {model: Dataset}])
+
+    if (!graph || !graph.dataset) {
+      throw createHttpError(404, 'graph not found')
+    }
+
+    const dataset = await getDatasetFromS3(graph.dataset.awsId)
+
+    if (!dataset) {
+      throw createHttpError(404, 'dataset not found')
+    }
+
+    res.send({dataset, graph})
+  } catch (err) {
+    next(err)
+  }
+})
+
+router.post('/', async (req, res, next) => {
+  try {
+    const user = requireUser(req.user, 'You need to be a user to save graph data')
     const graphId = crypto
       .randomBytes(8)
       .toString('base64')
@@ -50,10 +145,10 @@ router.post('/', (req, res, next) => {
       description,
       awsId
     } = req.body
-    const userId = req.user.id
+    const normalizedYAxes = normalizeYAxes(yAxis)
 
-    let makingGraph = Graph.create({
-      userId,
+    const newGraph = await Graph.create({
+      userId: user.id,
       graphId,
       xAxis,
       title,
@@ -63,33 +158,32 @@ router.post('/', (req, res, next) => {
       colors,
       description
     })
-    let makingYAxes = Promise.all(
-      yAxis.map(name => {
+
+    const newYAxes = await Promise.all(
+      normalizedYAxes.map(name => {
         return YAxis.create({name})
       })
     )
-    let makingDataset = Dataset.findOrCreate({
+
+    const [dataset] = await Dataset.findOrCreate({
       where: {
         name: datasetName,
-        userId,
+        userId: user.id,
         awsId
       }
     })
-    return Promise.all([makingGraph, makingYAxes, makingDataset])
-      .then(([newGraph, newYAxes, newDataset]) => {
-        let setY = newGraph.setYAxes(newYAxes)
-        let setDataset = newGraph.setDataset(newDataset[0])
-        return Promise.all([setY, setDataset])
-      })
-      .then(() => res.status(200).send(graphId))
-      .catch(next)
-  } else {
-    res.status(401).send('You need to be a user to save graph data')
+
+    await Promise.all([newGraph.setYAxes(newYAxes), newGraph.setDataset(dataset)])
+
+    res.status(200).send(graphId)
+  } catch (err) {
+    next(err)
   }
 })
 
-router.put('/:graphId', (req, res, next) => {
-  if (req.user) {
+router.put('/:graphId', async (req, res, next) => {
+  try {
+    const user = requireUser(req.user, 'You need to be logged in to edit this graph')
     const {graphId} = req.params
     const {
       xAxis,
@@ -101,116 +195,28 @@ router.put('/:graphId', (req, res, next) => {
       graphType,
       colors
     } = req.body
-    const userId = req.user.id
-    //find the graph you need
-    Graph.findOne({
-      where: {
-        graphId
-      },
-      include: [{model: YAxis}]
+    const graph = await getOwnedGraphByGraphId(graphId, user, [{model: YAxis}])
+
+    await graph.update({
+      xAxis,
+      xAxisLabel,
+      yAxisLabel,
+      title,
+      description,
+      graphType,
+      colors
     })
-      //update the found graph
-      .then(foundGraph => {
-        let effectedGraph = foundGraph.update({
-          xAxis,
-          xAxisLabel,
-          yAxisLabel,
-          title,
-          description,
-          graphType,
-          colors
-        })
-        //destroy the current yAxes
-        foundGraph.yAxes.map(yAxis => {
-          return yAxis.destroy()
-        })
-        //create new yAxes based off of what was sent
-        let newYAxes = Promise.all(
-          yAxis.map(y => {
-            return YAxis.create({name: y})
-          })
-        )
-        //return everything in a promise
-        return Promise.all([effectedGraph, newYAxes]) // CG: AFFECTED GRAPH!
-      })
-      //set the newYAxes as connected to the graph
-      .then(([updatedGraph, createdAxes]) => {
-        return updatedGraph.setYAxes(createdAxes)
-      })
-      .then(() => {
-        res.status(200).send('graph updated')
-      })
-      .catch(next)
-  } else {
-    res.status(401).send('You need to be logged in to edit this graph')
-  }
-})
 
-router.get('/aws/:awsId', (req, res, next) => {
-  if (req.user) {
-    //have some kind of security so that we don't do this if the user doesn't have access to the graph
-    const {awsId} = req.params
-    let datasetParams = {Bucket: AWS_BUCKET, Key: awsId}
-    //this makes the promise to do the actual request, get object is a get request
-    let findDatasetPromise = new AWS.S3({apiVersion: '2006-03-01'})
-      .getObject(datasetParams)
-      .promise()
-    findDatasetPromise
-      .then(result => {
-        let parsedDataset = JSON.parse(result.Body)
-        parsedDataset.dataset.awsId = awsId
-        res.json(parsedDataset)
-      })
-      .catch(next)
-  } else {
-    res.send(401).send('You must be logged in to access a dataset')
-  }
-})
+    await Promise.all(graph.yAxes.map(axis => axis.destroy()))
 
-router.get('/aws/images/:awsId', (req, res, next) => {
-  if (req.user) {
-    //have some kind of security so that we don't do this if the user doesn't have access to the graph
-    const {awsId} = req.params
-    let datasetParams = {Bucket: AWS_BUCKET, Key: awsId}
-    //this makes the promise to do the actual request, get object is a get request
-    let findDatasetPromise = new AWS.S3({apiVersion: '2006-03-01'})
-      .getObject(datasetParams)
-      .promise()
-    findDatasetPromise
-      .then(result => {
-        let parsedImage = JSON.parse(result.Body)
-        res.json(parsedImage)
-      })
-      .catch(next)
-  } else {
-    res.send(401).send('You must be logged in to access a dataset')
-  }
-})
+    const createdAxes = await Promise.all(
+      normalizeYAxes(yAxis).map(name => YAxis.create({name}))
+    )
 
-router.post('/aws', (req, res, next) => {
-  if (req.user) {
-    const awsId = crypto
-      .randomBytes(8)
-      .toString('base64')
-      .replace(/\//g, '7')
-    const {dataset, columnObj} = req.body
-    const stringifiedDataset = JSON.stringify({dataset, columnObj})
-    let datasetParams = {
-      Bucket: AWS_BUCKET,
-      Key: awsId,
-      Body: stringifiedDataset
-    }
+    await graph.setYAxes(createdAxes)
 
-    //this creates or updates the desired object
-    let uploadDatasetPromise = new AWS.S3({apiVersion: '2006-03-01'})
-      .putObject(datasetParams)
-      .promise()
-    uploadDatasetPromise
-      .then(data => {
-        res.status(200).send(awsId)
-      })
-      .catch(next)
-  } else {
-    res.status(401).send('Please log in to save your data')
+    res.status(200).send('graph updated')
+  } catch (err) {
+    next(err)
   }
 })

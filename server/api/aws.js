@@ -1,59 +1,76 @@
-const router = require('express').Router();
-const {Graph, YAxis, Dataset} = require('../db/models')
+const router = require('express').Router()
+const {Graph, Dataset} = require('../db/models')
 const {AWS_KEY, AWS_SECRET, AWS_BUCKET} = process.env || require('../../secrets')
 const AWS = require('aws-sdk')
-// set all the keys and region here
+const {requireUser, requireOwnership} = require('./access')
+
 AWS.config.update({
   accessKeyId: AWS_KEY,
   secretAccessKey: AWS_SECRET,
   region: 'us-east-2'
 })
 
-module.exports = router;
+const s3 = new AWS.S3({apiVersion: '2006-03-01'})
 
-router.get('/:awsId', (req, res, next) => {
-    const {awsId} = req.params
-    let datasetParams = {Bucket: AWS_BUCKET, Key: awsId}
-    //this makes the promise to do the actual request, get object is a get request
-    let findDatasetPromise = new AWS.S3({apiVersion: '2006-03-01'})
-    .getObject(datasetParams)
-    .promise()
-    findDatasetPromise
-    .then(result => {
-        let parsedDataset = JSON.parse(result.Body)
-        parsedDataset.awsId = awsId;
-        res.json(parsedDataset)
-    })
-    .catch(next)
-})
+module.exports = router
 
-router.get('/graph/:graphId', (req, res, next) => {
+router.get('/graph/:graphId', async (req, res, next) => {
+  try {
+    const user = requireUser(
+      req.user,
+      'You must be logged in to access a graph image'
+    )
     const {graphId} = req.params
-    let datasetParams = {Bucket: AWS_BUCKET, Key: graphId}
-    //this makes the promise to do the actual request, get object is a get request
-    let findDatasetPromise = new AWS.S3({apiVersion: '2006-03-01'})
-    .getObject(datasetParams)
-    .promise()
-    findDatasetPromise
-    .then(result => {
-        let parsedDataset = JSON.parse(result.Body)
-        res.json(parsedDataset)
-    })
-    .catch(next)
+    const graph = await Graph.findOne({where: {graphId}})
+
+    requireOwnership(graph, user, 'graph')
+
+    const result = await s3.getObject({Bucket: AWS_BUCKET, Key: graphId}).promise()
+    res.json(JSON.parse(result.Body))
+  } catch (err) {
+    next(err)
+  }
 })
 
-router.post('/graph/:graphId', (req, res, next) => {
+router.post('/graph/:graphId', async (req, res, next) => {
+  try {
+    const user = requireUser(req.user, 'Please log in to save graph images')
     const {graphId} = req.params
     const {svgBlob} = req.body
-    const stringifiedImage = JSON.stringify({svgBlob});
-    let datasetParams = {Bucket: AWS_BUCKET, Key: graphId, Body: stringifiedImage}
-    // this makes the promise to do the actual request, get object is a get request
-    let uploadBlobPromise = new AWS.S3({apiVersion: '2006-03-01'})
-    .putObject(datasetParams)
-    .promise()
-    uploadBlobPromise
-    .then(result => {
-        res.status(200).send(graphId);
-    })
-    .catch(next)
+    const graph = await Graph.findOne({where: {graphId}})
+
+    requireOwnership(graph, user, 'graph')
+
+    await s3
+      .putObject({
+        Bucket: AWS_BUCKET,
+        Key: graphId,
+        Body: JSON.stringify({svgBlob})
+      })
+      .promise()
+
+    res.status(200).send(graphId)
+  } catch (err) {
+    next(err)
+  }
+})
+
+router.get('/:awsId', async (req, res, next) => {
+  try {
+    const user = requireUser(
+      req.user,
+      'You must be logged in to access a dataset'
+    )
+    const {awsId} = req.params
+    const dataset = await Dataset.findOne({where: {awsId}})
+
+    requireOwnership(dataset, user, 'dataset')
+
+    const result = await s3.getObject({Bucket: AWS_BUCKET, Key: awsId}).promise()
+    const parsedDataset = JSON.parse(result.Body)
+    parsedDataset.awsId = awsId
+    res.json(parsedDataset)
+  } catch (err) {
+    next(err)
+  }
 })

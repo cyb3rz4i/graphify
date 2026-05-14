@@ -1,13 +1,16 @@
 const router = require('express').Router()
 const {User, Graph, YAxis, Dataset} = require('../db/models')
+const {
+  requireUser,
+  requireOwnership,
+  resolveRequestedUserId
+} = require('./access')
+const {buildUserLibraryResponse} = require('./library')
 module.exports = router
 
 router.get('/', async (req, res, next) => {
   try {
     const users = await User.findAll({
-      // explicitly select only the id and email fields - even though
-      // users' passwords are encrypted, it won't help if we just
-      // send everything to anyone who asks!
       attributes: ['id', 'email']
     })
     res.json(users)
@@ -16,61 +19,74 @@ router.get('/', async (req, res, next) => {
   }
 })
 
-router.delete('/dataset/:datasetId', (req, res, next) => {
-  if (req.user) {
-    const {datasetId} = req.params
-    const userId = req.user.id
-    Dataset.findById(datasetId).then(dataset => {
-      if (dataset.userId === userId) {
-        const awsId = dataset.awsId
-        dataset
-          .update({userId: null})
-          .then(result => {
-            res.status(200).send(awsId)
-          })
-          .catch(next)
-      } else {
-        res.status(401).send('You do not have permission to access this data')
-      }
-    })
-  } else {
-    res.status(401).send('You must login to effect datasets')
+router.delete('/dataset/:datasetId', async (req, res, next) => {
+  try {
+    const user = requireUser(req.user, 'You must login to effect datasets')
+    const dataset = await Dataset.findById(req.params.datasetId)
+    const ownedDataset = requireOwnership(dataset, user, 'dataset')
+
+    await ownedDataset.update({userId: null})
+    res.status(200).send(ownedDataset.awsId)
+  } catch (err) {
+    next(err)
   }
 })
 
-router.delete('/graph/:graphId', (req, res, next) => {
-  if (req.user) {
-    const {graphId} = req.params
-    const userId = req.user.id
-    Graph.findById(graphId).then(graph => {
-      if (graph.userId === userId) {
-        graph
-          .destroy()
-          .then(result => {
-            res.status(200).send('Graph deleted')
-          })
-          .catch(next)
-      } else {
-        res.status(401).send('You do not have permission to access this data')
-      }
-    })
-  } else {
-    res.status(401).send('You must login to effect datasets')
+router.delete('/graph/:graphId', async (req, res, next) => {
+  try {
+    const user = requireUser(req.user, 'You must login to effect datasets')
+    const graph = await Graph.findById(req.params.graphId)
+    const ownedGraph = requireOwnership(graph, user, 'graph')
+
+    await ownedGraph.destroy()
+    res.status(200).send('Graph deleted')
+  } catch (err) {
+    next(err)
   }
 })
 
-router.get('/:userId/graphs', (req, res, next) => {
-  const userId = Number(req.params.userId)
-  if (req.user && req.user.dataValues.id === userId) {
-    Graph.findAll({
-      where: {
-        userId: userId
-      },
-      include: [{model: YAxis}]
+router.get('/:userId/graphs', async (req, res, next) => {
+  try {
+    const userId = resolveRequestedUserId(req)
+    const graphs = await Graph.findAll({
+      where: {userId},
+      include: [{model: YAxis}, {model: Dataset}]
     })
-      .then(graphs => res.json(graphs))
-      .cacth(next)
-  } else {
-    res.send("You don't have permission to view this data")
+
+    res.json(graphs)
+  } catch (err) {
+    next(err)
+  }
+})
+
+router.get('/:userId/datasets', async (req, res, next) => {
+  try {
+    const userId = resolveRequestedUserId(req)
+    const datasets = await Dataset.findAll({
+      where: {userId},
+      include: [{model: Graph}]
+    })
+
+    res.json(datasets)
+  } catch (err) {
+    next(err)
+  }
+})
+
+router.get('/:userId/library', async (req, res, next) => {
+  try {
+    const userId = resolveRequestedUserId(req)
+    const user = await User.findById(userId, {
+      attributes: ['id', 'email'],
+      include: [
+        {model: Graph, include: [{model: Dataset}]},
+        {model: Dataset, include: [{model: Graph}]}
+      ]
+    })
+
+    const ownedUser = requireOwnership(user, req.user, 'user')
+    res.json(buildUserLibraryResponse(ownedUser))
+  } catch (err) {
+    next(err)
   }
 })

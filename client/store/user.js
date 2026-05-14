@@ -48,7 +48,7 @@ export const auth = (email, password, method, lastPage) => async dispatch => {
 
   try {
     dispatch(getUser(res.data))
-    !!lastPage ? history.push(lastPage) : history.push('/')
+    lastPage ? history.push(lastPage) : history.push('/')
   } catch (dispatchOrHistoryErr) {
     console.error(dispatchOrHistoryErr)
   }
